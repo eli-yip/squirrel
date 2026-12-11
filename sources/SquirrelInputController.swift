@@ -27,6 +27,8 @@ final class SquirrelInputController: IMKInputController {
   private var chordTimer: Timer?
   private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
+  private var panelUpdateGeneration: UInt = 0
+  private var caretPosition = CaretPositionTracker()
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -47,6 +49,7 @@ final class SquirrelInputController: IMKInputController {
     self.client ?= sender as? IMKTextInput
     if let app = client?.bundleIdentifier(), currentApp != app {
       currentApp = app
+      caretPosition.reset()
       updateAppOptions()
     }
 
@@ -189,6 +192,8 @@ final class SquirrelInputController: IMKInputController {
       lastModifiers.remove(.capsLock)
     }
     preedit = ""
+    panelUpdateGeneration &+= 1
+    caretPosition.invalidateCompositionCache()
     if session != 0 {
       let state = rimeAPI.get_option(session, "ascii_mode")
       let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
@@ -225,12 +230,16 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func hidePalettes() {
+    panelUpdateGeneration &+= 1
+    caretPosition.invalidateCompositionCache()
     NSApp.squirrelAppDelegate.panel?.hide()
     super.hidePalettes()
   }
 
   override func commitComposition(_ sender: Any!) {
     self.client ?= sender as? IMKTextInput
+    panelUpdateGeneration &+= 1
+    caretPosition.invalidateCompositionCache()
     if session != 0 {
       if let input = rimeAPI.get_input(session) {
         commit(string: String(cString: input))
@@ -469,6 +478,8 @@ private extension SquirrelInputController {
     var ctx = RimeContext_stdbool.rimeStructInit()
     if rimeAPI.get_context(session, &ctx) {
       let preedit = ctx.composition.preedit.map({ String(cString: $0) }) ?? ""
+      let numCandidates = Int(ctx.menu.num_candidates)
+      prefetchCaretRectIfNeeded(preedit: preedit, numCandidates: numCandidates)
 
       let start = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_start)), within: preedit) ?? preedit.startIndex
       let end = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_end)), within: preedit) ?? preedit.startIndex
@@ -527,7 +538,6 @@ private extension SquirrelInputController {
         }
       }
 
-      let numCandidates = Int(ctx.menu.num_candidates)
       var candidates = [String]()
       var comments = [String]()
       for i in 0..<numCandidates {
@@ -548,11 +558,12 @@ private extension SquirrelInputController {
       // swiftlint:enable identifier_name
       let page = Int(ctx.menu.page_no)
       let lastPage = ctx.menu.is_last_page
-
+      let highlighted = Int(ctx.menu.highlighted_candidate_index)
       let selRange = NSRange(location: start.utf16Offset(in: preedit), length: preedit.utf16.distance(from: start, to: end))
-      showPanel(preedit: inlinePreedit ? "" : preedit, selRange: selRange, caretPos: caretPos.utf16Offset(in: preedit),
-                candidates: candidates, comments: comments, labels: labels, highlighted: Int(ctx.menu.highlighted_candidate_index),
-                page: page, lastPage: lastPage)
+      let panelCaretPos = caretPos.utf16Offset(in: preedit)
+      schedulePanelUpdate(preedit: inlinePreedit ? "" : preedit, selRange: selRange, caretPos: panelCaretPos,
+                          candidates: candidates, comments: comments, labels: labels, highlighted: highlighted,
+                          page: page, lastPage: lastPage)
       _ = rimeAPI.free_context(&ctx)
     } else {
       hidePalettes()
@@ -605,17 +616,52 @@ private extension SquirrelInputController {
     client.setMarkedText(attrString, selectionRange: NSRange(location: caretPos, length: 0), replacementRange: .empty)
   }
 
+  func prefetchCaretRectIfNeeded(preedit: String, numCandidates: Int) {
+    // Query caret position before setMarkedText when starting a new composition.
+    // Clients like Chromium can serve the collapsed caret rect from browser-side
+    // cache before marked text invalidates cached bounds and forces a blocking
+    // renderer IPC (up to 1500 ms).
+    let needsPanel = numCandidates > 0 || (!inlinePreedit && !preedit.isEmpty)
+    guard self.preedit.isEmpty, needsPanel, caretPosition.cachedRect == nil, let client = client else { return }
+    _ = caretPosition.queryIfAllowed(client: client)
+  }
+
   // swiftlint:disable:next function_parameter_count
-  func showPanel(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
-    guard let client = client else { return }
-    var inputPos = NSRect()
-    client.attributes(forCharacterIndex: 0, lineHeightRectangle: &inputPos)
-    if let panel = NSApp.squirrelAppDelegate.panel {
-      panel.position = inputPos
-      panel.inputController = self
-      panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels,
-                   highlighted: highlighted, page: page, lastPage: lastPage, update: true)
+  func schedulePanelUpdate(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String],
+                           labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
+    panelUpdateGeneration &+= 1
+    let generation = panelUpdateGeneration
+    if !candidates.isEmpty || !preedit.isEmpty {
+      DispatchQueue.main.async { [weak self] in
+        self?.showPanel(generation: generation, preedit: preedit, selRange: selRange, caretPos: caretPos,
+                        candidates: candidates, comments: comments, labels: labels, highlighted: highlighted,
+                        page: page, lastPage: lastPage)
+      }
+    } else {
+      caretPosition.invalidateCompositionCache()
+      showEmptyPanel(selRange: selRange, page: page, lastPage: lastPage)
     }
+  }
+
+  // swiftlint:disable:next function_parameter_count
+  func showPanel(generation: UInt, preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
+    guard generation == panelUpdateGeneration, let client = client, let panel = NSApp.squirrelAppDelegate.panel else { return }
+    panel.position = caretPosition.resolvePosition(client: client, fallback: panel.position, cacheResult: true)
+    panel.inputController = self
+    panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels,
+                 highlighted: highlighted, page: page, lastPage: lastPage, update: true)
+  }
+
+  func showEmptyPanel(selRange: NSRange, page: Int, lastPage: Bool) {
+    guard let panel = NSApp.squirrelAppDelegate.panel else { return }
+    // Skip querying client geometry when merely hiding the panel; only query
+    // if a status notification (e.g. ascii_mode toggle) needs to be positioned.
+    if panel.hasPendingStatusMessage, let client = client {
+      panel.position = caretPosition.resolvePosition(client: client, fallback: panel.position, cacheResult: false)
+    }
+    panel.inputController = self
+    panel.update(preedit: "", selRange: selRange, caretPos: 0, candidates: [], comments: [], labels: [],
+                 highlighted: 0, page: page, lastPage: lastPage, update: true)
   }
 
   private func handleASCIIModeToggle(_ notification: Notification) {
@@ -639,4 +685,61 @@ private extension SquirrelInputController {
     )
   }
 
+}
+
+private struct CaretPositionTracker {
+  private static let slowQueryThreshold: TimeInterval = 0.1
+  private static let cooldownDuration: TimeInterval = 3.0
+
+  private(set) var cachedRect: NSRect?
+  private var cooldownUntil: TimeInterval = 0
+
+  mutating func invalidateCompositionCache() {
+    cachedRect = nil
+  }
+
+  mutating func reset() {
+    cachedRect = nil
+    cooldownUntil = 0
+  }
+
+  mutating func queryIfAllowed(client: IMKTextInput) -> NSRect? {
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now >= cooldownUntil else { return nil }
+
+    var rect = NSRect()
+    client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+    let elapsed = ProcessInfo.processInfo.systemUptime - now
+    if elapsed >= Self.slowQueryThreshold {
+      cooldownUntil = now + elapsed + Self.cooldownDuration
+    }
+
+    guard Self.isValidCaretRect(rect) else { return nil }
+    cachedRect = rect
+    return rect
+  }
+
+  mutating func resolvePosition(client: IMKTextInput, fallback: NSRect, cacheResult: Bool) -> NSRect {
+    if let cached = cachedRect {
+      return cached
+    }
+    if let queried = queryIfAllowed(client: client) {
+      if !cacheResult {
+        cachedRect = nil
+      }
+      return queried
+    }
+    if Self.isValidCaretRect(fallback) {
+      return fallback
+    }
+    let mouse = NSEvent.mouseLocation
+    return NSRect(x: mouse.x, y: mouse.y, width: 0, height: 20)
+  }
+
+  static func isValidCaretRect(_ rect: NSRect) -> Bool {
+    rect.height > 0 &&
+    rect.origin.x.isFinite && rect.origin.y.isFinite &&
+    rect.size.width.isFinite && rect.size.height.isFinite &&
+    (abs(rect.origin.x) > 1 || abs(rect.origin.y) > 1)
+  }
 }

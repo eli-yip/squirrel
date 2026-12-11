@@ -63,6 +63,9 @@ final class SquirrelPanel: NSPanel {
   var inlineCandidate: Bool {
     view.currentTheme.inlineCandidate
   }
+  var hasPendingStatusMessage: Bool {
+    !statusMessage.isEmpty
+  }
 
   // swiftlint:disable:next cyclomatic_complexity
   override func sendEvent(_ event: NSEvent) {
